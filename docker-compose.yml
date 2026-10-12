@@ -111,6 +111,35 @@ services:
         max-file: "3"
 
   # ═══════════════════════════════════════════════════════════════
+  # MONGO — Database (internal + port ke localhost)
+  # ═══════════════════════════════════════════════════════════════
+  mongo:
+    image: mongo:4.4
+    container_name: lms-circlo-mongo
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:27017:27017"
+    volumes:
+      - mongo_data:/data/db
+      - mongo_config:/data/configdb
+    secrets:
+      - mongo_root_user
+      - mongo_root_password
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: [ "CMD", "mongo", "--eval", "db.adminCommand('ping')" ]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # ═══════════════════════════════════════════════════════════════
   # FRONTEND — React static
   # ═══════════════════════════════════════════════════════════════
   frontend:
@@ -146,6 +175,10 @@ services:
 volumes:
   postgres_data:
   backend_uploads:
+  mongo_data:
+    name: lms-nala_mongo_data # paksa pakai volume lama
+  mongo_config:
+    name: lms-nala_mongo_config # paksa pakai volume lama
 
 secrets:
   mongo_root_user:
