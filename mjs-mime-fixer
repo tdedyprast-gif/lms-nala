@@ -1,0 +1,16 @@
+export default {
+    async fetch(request) {
+        const response = await fetch(request);
+        const url = new URL(request.url);
+        if (url.pathname.endsWith('.mjs')) {
+            const newHeaders = new Headers(response.headers);
+            newHeaders.set('Content-Type', 'application/javascript');
+            return new Response(response.body, {
+                status: response.status,
+                statusText: response.statusText,
+                headers: newHeaders,
+            });
+        }
+        return response;
+    },
+};

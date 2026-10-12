@@ -4,7 +4,7 @@ import HTMLFlipBook from 'react-pageflip';
 import { BookOpen, ChevronLeft, ChevronRight, Maximize2, X } from 'lucide-react';
 import { API_BASE } from '../lib/constants';
 
-pdfjs.GlobalWorkerOptions.workerSrc = `${process.env.PUBLIC_URL || ''}/pdf.worker.min.mjs`;
+pdfjs.GlobalWorkerOptions.workerSrc = `${process.env.PUBLIC_URL || ''}/pdf.worker.min.js`;
 
 export function resolvePdfUrl(url) {
   if (!url) return '';
@@ -108,7 +108,7 @@ export default function PdfFlipbook({ url, title }) {
         </div>
         <div className="flex gap-2">
           <a href={resolvedUrl} target="_blank" rel="noreferrer" className="flipbook-btn-icon" title="Buka di tab baru">
-            <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
+            <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" /><polyline points="15 3 21 3 21 9" /><line x1="10" y1="14" x2="21" y2="3" /></svg>
           </a>
           <button type="button" onClick={() => setFullscreen(true)} className="flipbook-btn-icon" title="Layar penuh">
             <Maximize2 size={14} />

@@ -33,6 +33,11 @@ FROM nginx:1.27-alpine AS runtime
 LABEL org.opencontainers.image.title="LMS Frontend"
 LABEL org.opencontainers.image.vendor="Dwijacode"
 
+# Patch MIME types untuk .mjs (agar browser menerima MIME JavaScript yang benar)
+RUN sed -i 's|application/javascript\( *\)js;|application/javascript\1js mjs;|' /etc/nginx/mime.types \
+    && grep -q "mjs" /etc/nginx/mime.types
+
+
 # Copy config
 COPY nginx.conf /etc/nginx/conf.d/default.conf
 
