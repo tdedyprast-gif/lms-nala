@@ -17,6 +17,7 @@ import Grading from './pages/Grading';
 import Cohort from './pages/Cohort';
 import Users from './pages/Users';
 import MyCourses from './pages/MyCourses';
+import BackupRestore from './pages/BackupRestore';
 
 function Protected({ children, roles }) {
   const { user, loading } = useAuth();
@@ -41,6 +42,7 @@ function App() {
             {/* Admin & Donor */}
             <Route path="/programs" element={<Protected roles={['admin', 'donor']}><Programs /></Protected>} />
             <Route path="/users" element={<Protected roles={['admin']}><Users /></Protected>} />
+            <Route path="/backup" element={<Protected roles={['admin']}><BackupRestore /></Protected>} />
 
             {/* Admin & Instructor */}
             <Route path="/courses" element={<Protected roles={['admin', 'instructor']}><Courses /></Protected>} />

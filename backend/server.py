@@ -20,13 +20,24 @@ from typing import List, Optional, Literal
 import bcrypt
 import jwt
 import resend
+import tempfile
 from fastapi import FastAPI, APIRouter, HTTPException, Depends, Request, Response, status, UploadFile, File, Form
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
 from pydantic import BaseModel, Field, EmailStr, ConfigDict
+
+from backup_utils import (
+    BACKUP_COLLECTIONS,
+    MAX_BACKUP_UPLOAD_BYTES,
+    STREAM_CHUNK_SIZE,
+    apply_backup_restore,
+    build_backup_zip,
+    ensure_tmp_dir,
+    scan_upload_files,
+)
 
 
 # ---------- App / DB Setup ----------
@@ -1086,19 +1097,151 @@ async def upload_pdf(
 
 
 @api.get("/uploads/{filename}")
-async def serve_upload(filename: str):
+async def serve_upload(filename: str, download: bool = False):
     # Sanitasi: hanya izinkan nama file sederhana
-    if "/" in filename or "\\" in filename or ".." in filename:
+    if not filename or filename.startswith(".") or "/" in filename or "\\" in filename or ".." in filename:
         raise HTTPException(status_code=400, detail="Invalid filename")
     filepath = UPLOAD_DIR / filename
     if not filepath.is_file():
         raise HTTPException(status_code=404, detail="File tidak ditemukan")
     media_type = "application/pdf" if filepath.suffix.lower() == ".pdf" else None
+    headers = None
+    if download:
+        headers = {"Content-Disposition": f'attachment; filename="{filename}"'}
+    elif media_type:
+        headers = {"Content-Disposition": "inline"}
     return FileResponse(
         filepath,
         media_type=media_type,
-        headers={"Content-Disposition": "inline"} if media_type else None,
+        headers=headers,
     )
+
+
+# ---------- Admin Backup & Restore ----------
+@api.get("/admin/backup/summary")
+async def admin_backup_summary(user: dict = Depends(require_roles("admin"))):
+    collections = {}
+    for col in BACKUP_COLLECTIONS:
+        collections[col] = await db[col].count_documents({})
+
+    scanned = scan_upload_files(UPLOAD_DIR)
+    modules = await db.modules.find({}, {"_id": 0, "title": 1, "course_id": 1, "pdf_url": 1}).to_list(None)
+    courses = await db.courses.find({}, {"_id": 0, "id": 1, "title": 1}).to_list(None)
+    course_titles = {c.get("id"): c.get("title", "") for c in courses}
+
+    pdf_links = {}
+    for m in modules:
+        pdf_url = m.get("pdf_url") or ""
+        if pdf_url.startswith("/api/uploads/"):
+            fname = pdf_url.split("/api/uploads/", 1)[1]
+            pdf_links[fname] = {
+                "module_title": m.get("title") or "",
+                "course_title": course_titles.get(m.get("course_id"), ""),
+            }
+
+    pdfs = []
+    for item in scanned["pdfs"]:
+        meta = pdf_links.get(item["filename"], {})
+        pdfs.append({
+            **item,
+            "module_title": meta.get("module_title", ""),
+            "course_title": meta.get("course_title", ""),
+        })
+
+    return {
+        "collections": collections,
+        "total_documents": sum(collections.values()),
+        "pdfs": pdfs,
+        "pdf_count": len(pdfs),
+        "pdf_total_bytes": scanned["pdf_total_bytes"],
+        "thumbnails_count": len(scanned["thumbnails"]),
+        "thumbnails_total_bytes": scanned["thumbnails_total_bytes"],
+        "total_files_bytes": scanned["total_bytes"],
+    }
+
+
+@api.get("/admin/backup/export")
+async def admin_backup_export(
+    scope: Literal["full", "database", "pdfs"] = "full",
+    user: dict = Depends(require_roles("admin")),
+):
+    zip_path, _ = await build_backup_zip(db, UPLOAD_DIR, DB_NAME, scope=scope)
+    download_name = f"lms-backup-{scope}-{now_utc().strftime('%Y%m%d-%H%M%S')}.zip"
+
+    def iter_file():
+        try:
+            with zip_path.open("rb") as f:
+                while True:
+                    chunk = f.read(STREAM_CHUNK_SIZE)
+                    if not chunk:
+                        break
+                    yield chunk
+        finally:
+            if zip_path.exists():
+                try:
+                    zip_path.unlink()
+                except OSError:
+                    pass
+
+    return StreamingResponse(
+        iter_file(),
+        media_type="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="{download_name}"'},
+    )
+
+
+@api.post("/admin/backup/restore")
+async def admin_backup_restore(
+    file: UploadFile = File(...),
+    restore_database: bool = Form(True),
+    restore_files: bool = Form(True),
+    mode: Literal["replace", "merge"] = Form("replace"),
+    user: dict = Depends(require_roles("admin")),
+):
+    ext = Path(file.filename).suffix.lower() if file.filename else ""
+    if ext != ".zip":
+        raise HTTPException(status_code=400, detail="Format file backup harus .zip")
+
+    tmp_dir = ensure_tmp_dir(UPLOAD_DIR)
+    fd, raw_tmp = tempfile.mkstemp(dir=str(tmp_dir), prefix="upload-restore-", suffix=".zip")
+    tmp_zip = Path(raw_tmp)
+
+    try:
+        total_size = 0
+        with os.fdopen(fd, "wb") as out_f:
+            while True:
+                chunk = await file.read(STREAM_CHUNK_SIZE)
+                if not chunk:
+                    break
+                total_size += len(chunk)
+                if total_size > MAX_BACKUP_UPLOAD_BYTES:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"Ukuran file backup maksimal {MAX_BACKUP_UPLOAD_BYTES // (1024 * 1024)} MB",
+                    )
+                out_f.write(chunk)
+
+        current_admin_doc = await db.users.find_one({"id": user["id"]})
+        try:
+            result = await apply_backup_restore(
+                db=db,
+                upload_dir=UPLOAD_DIR,
+                zip_path=tmp_zip,
+                restore_database=restore_database,
+                restore_files=restore_files,
+                mode=mode,
+                current_admin_doc=current_admin_doc,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+        return result
+    finally:
+        if tmp_zip.exists():
+            try:
+                tmp_zip.unlink()
+            except OSError:
+                pass
 
 
 # ---------- App Wire-up ----------
@@ -1110,6 +1253,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["Content-Disposition"],
 )
 
 
