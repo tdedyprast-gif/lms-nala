@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import csv
 import hashlib
+import io
 import json
 import os
+import re
 import stat
 import tempfile
 import zipfile
@@ -32,6 +35,7 @@ BACKUP_COLLECTIONS: Tuple[str, ...] = (
     "submissions",
 )
 ALLOWED_THUMBNAIL_EXTENSIONS = {".jpg", ".jpeg", ".png", ".gif", ".webp"}
+EXPORT_INFO_CSV_FILES = {"courses.csv", "modules.csv"}
 MAX_BACKUP_UPLOAD_BYTES = 200 * 1024 * 1024  # 200 MB
 MAX_UNCOMPRESSED_TOTAL_BYTES = 500 * 1024 * 1024  # 500 MB
 MAX_SINGLE_FILE_BYTES = 100 * 1024 * 1024  # 100 MB
@@ -56,6 +60,23 @@ def is_safe_flat_filename(name: str) -> bool:
     if name in (".", ".."):
         return False
     return True
+
+
+def slugify_filename(text: str, fallback: str = "course", max_len: int = 40) -> str:
+    """Create a safe lowercase ASCII slug for download filenames."""
+    slug = re.sub(r"[^a-z0-9]+", "-", (text or "").lower()).strip("-")
+    if max_len > 0:
+        slug = slug[:max_len].strip("-")
+    return slug or fallback
+
+
+def _rows_to_csv_bytes(headers: List[str], rows: List[List[Any]]) -> bytes:
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(headers)
+    for row in rows:
+        writer.writerow(["" if v is None else v for v in row])
+    return ("\ufeff" + buf.getvalue()).encode("utf-8")
 
 
 def _format_mtime(ts: float) -> str:
@@ -218,6 +239,234 @@ async def build_backup_zip(
         raise
 
 
+async def build_courses_export_zip(
+    db: Any,
+    upload_dir: Path,
+    db_name: str,
+    course_filter: Optional[Dict[str, Any]] = None,
+    single_course_id: Optional[str] = None,
+) -> Tuple[Path, Dict[str, Any]]:
+    """Build a ZIP containing course/module tables (CSV + JSON) and referenced PDF/thumbnail files."""
+    courses = await db["courses"].find(course_filter or {}).to_list(length=None)
+    course_ids = [c["id"] for c in courses if isinstance(c, dict) and c.get("id")]
+
+    if course_ids:
+        modules = await db["modules"].find({"course_id": {"$in": course_ids}}).to_list(length=None)
+    else:
+        modules = []
+    modules.sort(key=lambda m: (str(m.get("course_id") or ""), int(m.get("order") or 0)))
+
+    programs = await _fetch_all_docs(db["programs"])
+    users = await _fetch_all_docs(db["users"])
+    enrollments = (
+        await db["enrollments"].find({"course_id": {"$in": course_ids}}).to_list(length=None)
+        if course_ids
+        else []
+    )
+
+    program_titles = {p.get("id"): p.get("title", "") for p in programs if isinstance(p, dict)}
+    user_names = {u.get("id"): u.get("name", "") for u in users if isinstance(u, dict)}
+    course_titles = {c.get("id"): c.get("title", "") for c in courses if isinstance(c, dict)}
+
+    module_counts: Dict[str, int] = {}
+    course_pdfs: Dict[str, List[str]] = {}
+    for m in modules:
+        cid = m.get("course_id") or ""
+        module_counts[cid] = module_counts.get(cid, 0) + 1
+        pdf_url = m.get("pdf_url") or ""
+        if pdf_url.startswith("/api/uploads/"):
+            fname = pdf_url.split("/api/uploads/", 1)[1]
+            course_pdfs.setdefault(cid, [])
+            if fname not in course_pdfs[cid]:
+                course_pdfs[cid].append(fname)
+
+    student_counts: Dict[str, int] = {}
+    for e in enrollments:
+        cid = e.get("course_id") or ""
+        student_counts[cid] = student_counts.get(cid, 0) + 1
+
+    tmp_dir = ensure_tmp_dir(upload_dir)
+    fd, raw_path = tempfile.mkstemp(dir=str(tmp_dir), prefix="courses-export-", suffix=".zip")
+    os.close(fd)
+    zip_path = Path(raw_path)
+
+    manifest: Dict[str, Any] = {
+        "version": BACKUP_FORMAT_VERSION,
+        "app": "lms-nala",
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "db_name": db_name,
+        "scope": "courses",
+        "course_id": single_course_id,
+        "collections": {
+            "courses": len(courses),
+            "modules": len(modules),
+        },
+        "pdfs": [],
+        "missing_pdfs": [],
+        "thumbnails": [],
+    }
+
+    try:
+        with zipfile.ZipFile(zip_path, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+            course_rows: List[List[Any]] = []
+            for c in courses:
+                cid = c.get("id") or ""
+                course_rows.append(
+                    [
+                        cid,
+                        c.get("title") or "",
+                        c.get("description") or "",
+                        c.get("program_id") or "",
+                        program_titles.get(c.get("program_id"), ""),
+                        c.get("instructor_id") or "",
+                        user_names.get(c.get("instructor_id"), ""),
+                        c.get("thumbnail") or "",
+                        module_counts.get(cid, 0),
+                        student_counts.get(cid, 0),
+                        "; ".join(course_pdfs.get(cid, [])),
+                        c.get("created_at") or "",
+                    ]
+                )
+
+            module_rows: List[List[Any]] = []
+            for m in modules:
+                cid = m.get("course_id") or ""
+                pdf_url = m.get("pdf_url") or ""
+                pdf_filename = pdf_url.split("/api/uploads/", 1)[1] if pdf_url.startswith("/api/uploads/") else ""
+                module_rows.append(
+                    [
+                        m.get("id") or "",
+                        cid,
+                        course_titles.get(cid, ""),
+                        m.get("order") if m.get("order") is not None else 0,
+                        m.get("title") or "",
+                        m.get("content") or "",
+                        pdf_url,
+                        pdf_filename,
+                        bool(m.get("has_assignment")),
+                        m.get("assignment_title") or "",
+                        m.get("assignment_description") or "",
+                        m.get("max_score") if m.get("max_score") is not None else 100,
+                        m.get("created_at") or "",
+                    ]
+                )
+
+            zf.writestr(
+                "courses.csv",
+                _rows_to_csv_bytes(
+                    [
+                        "id",
+                        "title",
+                        "description",
+                        "program_id",
+                        "program_title",
+                        "instructor_id",
+                        "instructor_name",
+                        "thumbnail",
+                        "module_count",
+                        "student_count",
+                        "pdf_files",
+                        "created_at",
+                    ],
+                    course_rows,
+                ),
+            )
+            zf.writestr(
+                "modules.csv",
+                _rows_to_csv_bytes(
+                    [
+                        "id",
+                        "course_id",
+                        "course_title",
+                        "order",
+                        "title",
+                        "content",
+                        "pdf_url",
+                        "pdf_filename",
+                        "has_assignment",
+                        "assignment_title",
+                        "assignment_description",
+                        "max_score",
+                        "created_at",
+                    ],
+                    module_rows,
+                ),
+            )
+            zf.writestr("database/courses.json", bson_dumps(courses, indent=2).encode("utf-8"))
+            zf.writestr("database/modules.json", bson_dumps(modules, indent=2).encode("utf-8"))
+
+            seen_pdfs = set()
+            for m in modules:
+                pdf_url = m.get("pdf_url") or ""
+                if not pdf_url.startswith("/api/uploads/"):
+                    continue
+                fname = pdf_url.split("/api/uploads/", 1)[1]
+                if not is_safe_flat_filename(fname) or Path(fname).suffix.lower() != ".pdf":
+                    continue
+                if fname in seen_pdfs:
+                    continue
+                seen_pdfs.add(fname)
+                cid = m.get("course_id") or ""
+                fpath = upload_dir / fname
+                if fpath.is_file():
+                    zf.write(fpath, arcname=f"pdfs/{fname}")
+                    manifest["pdfs"].append(
+                        {
+                            "filename": fname,
+                            "size_bytes": fpath.stat().st_size,
+                            "sha256": _sha256_file(fpath),
+                            "course_id": cid,
+                            "course_title": course_titles.get(cid, ""),
+                            "module_id": m.get("id") or "",
+                            "module_title": m.get("title") or "",
+                        }
+                    )
+                else:
+                    manifest["missing_pdfs"].append(
+                        {
+                            "filename": fname,
+                            "course_title": course_titles.get(cid, ""),
+                            "module_title": m.get("title") or "",
+                        }
+                    )
+
+            seen_thumbs = set()
+            for c in courses:
+                thumb = c.get("thumbnail") or ""
+                if not thumb.startswith("/api/uploads/"):
+                    continue
+                fname = thumb.split("/api/uploads/", 1)[1]
+                if (
+                    not is_safe_flat_filename(fname)
+                    or Path(fname).suffix.lower() not in ALLOWED_THUMBNAIL_EXTENSIONS
+                ):
+                    continue
+                if fname in seen_thumbs:
+                    continue
+                seen_thumbs.add(fname)
+                fpath = upload_dir / fname
+                if fpath.is_file():
+                    zf.write(fpath, arcname=f"thumbnails/{fname}")
+                    manifest["thumbnails"].append(
+                        {
+                            "filename": fname,
+                            "size_bytes": fpath.stat().st_size,
+                            "sha256": _sha256_file(fpath),
+                        }
+                    )
+
+            zf.writestr("manifest.json", json.dumps(manifest, indent=2).encode("utf-8"))
+
+        return zip_path, manifest
+    except Exception:
+        if zip_path.exists():
+            try:
+                zip_path.unlink()
+            except OSError:
+                pass
+        raise
+
+
 def _validate_archive_member_path(raw_name: str) -> Tuple[str, ...]:
     if not raw_name or raw_name.startswith("/") or "\\" in raw_name:
         raise ValueError(f"Path arsip tidak aman: {raw_name}")
@@ -270,6 +519,8 @@ def validate_and_inspect_backup_zip(zip_path: Path) -> Dict[str, Any]:
                     if not isinstance(parsed_manifest, dict):
                         raise ValueError("manifest.json tidak valid.")
                     manifest = parsed_manifest
+                elif len(parts) == 1 and parts[0] in EXPORT_INFO_CSV_FILES:
+                    continue
                 elif len(parts) == 2 and parts[0] == "database" and parts[1].endswith(".json"):
                     col_name = parts[1][:-5]
                     if col_name not in BACKUP_COLLECTIONS:

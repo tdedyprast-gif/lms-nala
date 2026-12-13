@@ -35,8 +35,10 @@ from backup_utils import (
     STREAM_CHUNK_SIZE,
     apply_backup_restore,
     build_backup_zip,
+    build_courses_export_zip,
     ensure_tmp_dir,
     scan_upload_files,
+    slugify_filename,
 )
 
 
@@ -702,6 +704,44 @@ async def list_courses(program_id: Optional[str] = None, user: dict = Depends(ge
     return courses
 
 
+def _stream_zip_file_response(zip_path: Path, download_name: str) -> StreamingResponse:
+    def iter_file():
+        try:
+            with zip_path.open("rb") as f:
+                while True:
+                    chunk = f.read(STREAM_CHUNK_SIZE)
+                    if not chunk:
+                        break
+                    yield chunk
+        finally:
+            if zip_path.exists():
+                try:
+                    zip_path.unlink()
+                except OSError:
+                    pass
+
+    return StreamingResponse(
+        iter_file(),
+        media_type="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="{download_name}"'},
+    )
+
+
+@api.get("/courses/export")
+async def export_courses(
+    program_id: Optional[str] = None,
+    user: dict = Depends(require_roles("admin", "instructor")),
+):
+    q = {}
+    if program_id:
+        q["program_id"] = program_id
+    if user["role"] == "instructor":
+        q["instructor_id"] = user["id"]
+    zip_path, _ = await build_courses_export_zip(db, UPLOAD_DIR, DB_NAME, course_filter=q)
+    download_name = f"lms-courses-export-{now_utc().strftime('%Y%m%d-%H%M%S')}.zip"
+    return _stream_zip_file_response(zip_path, download_name)
+
+
 @api.get("/courses/{course_id}")
 async def get_course(course_id: str, user: dict = Depends(get_current_user)):
     c = await db.courses.find_one({"id": course_id}, {"_id": 0})
@@ -713,6 +753,28 @@ async def get_course(course_id: str, user: dict = Depends(get_current_user)):
         inst = await db.users.find_one({"id": c["instructor_id"]}, {"_id": 0, "name": 1, "email": 1})
         c["instructor"] = inst
     return c
+
+
+@api.get("/courses/{course_id}/export")
+async def export_single_course(
+    course_id: str,
+    user: dict = Depends(require_roles("admin", "instructor")),
+):
+    c = await db.courses.find_one({"id": course_id}, {"_id": 0})
+    if not c:
+        raise HTTPException(404, "Course not found")
+    if user["role"] == "instructor" and c.get("instructor_id") != user["id"]:
+        raise HTTPException(403, "Not your course")
+    zip_path, _ = await build_courses_export_zip(
+        db,
+        UPLOAD_DIR,
+        DB_NAME,
+        course_filter={"id": course_id},
+        single_course_id=course_id,
+    )
+    slug = slugify_filename(c.get("title", ""), fallback="course")
+    download_name = f"lms-course-{slug}-{now_utc().strftime('%Y%m%d-%H%M%S')}.zip"
+    return _stream_zip_file_response(zip_path, download_name)
 
 
 @api.patch("/courses/{course_id}")
@@ -1167,27 +1229,7 @@ async def admin_backup_export(
 ):
     zip_path, _ = await build_backup_zip(db, UPLOAD_DIR, DB_NAME, scope=scope)
     download_name = f"lms-backup-{scope}-{now_utc().strftime('%Y%m%d-%H%M%S')}.zip"
-
-    def iter_file():
-        try:
-            with zip_path.open("rb") as f:
-                while True:
-                    chunk = f.read(STREAM_CHUNK_SIZE)
-                    if not chunk:
-                        break
-                    yield chunk
-        finally:
-            if zip_path.exists():
-                try:
-                    zip_path.unlink()
-                except OSError:
-                    pass
-
-    return StreamingResponse(
-        iter_file(),
-        media_type="application/zip",
-        headers={"Content-Disposition": f'attachment; filename="{download_name}"'},
-    )
+    return _stream_zip_file_response(zip_path, download_name)
 
 
 @api.post("/admin/backup/restore")

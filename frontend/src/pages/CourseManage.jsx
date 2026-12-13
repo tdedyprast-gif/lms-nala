@@ -3,8 +3,9 @@ import Shell from '../components/Shell';
 import { useParams } from 'react-router-dom';
 import { api, formatApiError } from '../lib/api';
 import { toast } from 'sonner';
-import { Plus, Trash2, Edit3, FileText } from 'lucide-react';
+import { Plus, Trash2, Edit3, FileText, Download } from 'lucide-react';
 import PdfFlipbook from '../components/PdfFlipbook';
+import { downloadApiFile, parseBlobError } from '../lib/download';
 
 const emptyForm = (order = 1) => ({
   title: '', content: '', pdf_url: '', order, has_assignment: false,
@@ -18,6 +19,7 @@ export default function CourseManage() {
   const [editing, setEditing] = useState(null);
   const [form, setForm] = useState(emptyForm());
   const [uploadingPdf, setUploadingPdf] = useState(false);
+  const [exporting, setExporting] = useState(false);
   const pdfInputRef = useRef(null);
 
   const load = useCallback(
@@ -82,20 +84,45 @@ export default function CourseManage() {
     setShowForm(true);
   };
 
+  const handleExportCourse = async () => {
+    setExporting(true);
+    try {
+      await downloadApiFile(`/courses/${id}/export`, {
+        fallbackFilename: `lms-course-${id}.zip`,
+      });
+      toast.success('Course & PDF berhasil diexport');
+    } catch (err) {
+      toast.error(await parseBlobError(err));
+    }
+    setExporting(false);
+  };
+
   if (!course) return <Shell><div>Memuat…</div></Shell>;
 
   return (
     <Shell>
-      <div className="flex items-center justify-between mb-6">
+      <div className="flex flex-wrap items-center justify-between gap-3 mb-6">
         <div>
           <p className="label">Kurikulum</p>
           <h2 className="text-3xl font-semibold">{course.title}</h2>
           <p className="text-[#666] mt-1">{course.description}</p>
         </div>
-        <button onClick={() => { setShowForm(true); setEditing(null); setForm(emptyForm((course.modules?.length || 0) + 1)); }}
-          className="btn btn-primary flex items-center gap-2" data-testid="new-module-btn">
-          <Plus size={16} /> Materi Baru
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={handleExportCourse}
+            disabled={exporting}
+            className="btn btn-outline flex items-center gap-2"
+            data-testid="export-course-manage-btn"
+          >
+            <Download size={16} />
+            {exporting ? 'Mengexport…' : 'Export Course & PDF'}
+          </button>
+          <button onClick={() => { setShowForm(true); setEditing(null); setForm(emptyForm((course.modules?.length || 0) + 1)); }}
+            className="btn btn-primary flex items-center gap-2" data-testid="new-module-btn">
+            <Plus size={16} /> Materi Baru
+          </button>
+        </div>
       </div>
 
       {showForm && (

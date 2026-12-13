@@ -17,12 +17,16 @@ from backup_utils import (  # noqa: E402
     BACKUP_TMP_DIRNAME,
     apply_backup_restore,
     build_backup_zip,
+    build_courses_export_zip,
 )
 
 
 def _matches(doc: dict, query: dict) -> bool:
     for k, v in query.items():
-        if doc.get(k) != v:
+        if isinstance(v, dict) and "$in" in v:
+            if doc.get(k) not in v["$in"]:
+                return False
+        elif doc.get(k) != v:
             return False
     return True
 
@@ -282,6 +286,99 @@ class BackupUtilsTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self._run(apply_backup_restore(self.db, self.upload_dir, bad_col_zip))
         self.assertEqual(len(self.db.users.docs), 2)
+
+    def test_build_courses_export_zip_all_and_missing_pdfs(self):
+        # Add second course + missing PDF reference + local thumbnail on course c-1
+        (self.upload_dir / "modul2.pdf").write_bytes(b"%PDF-1.4\nSecond PDF\n%%EOF")
+        self.db.courses.docs[0]["thumbnail"] = "/api/uploads/cover.png"
+        self.db.courses.docs.append({"id": "c-2", "program_id": "p-1", "title": "Kursus B"})
+        self.db.modules.docs.append(
+            {"id": "m-2", "course_id": "c-2", "title": "Modul Dua", "pdf_url": "/api/uploads/modul2.pdf"}
+        )
+        self.db.modules.docs.append(
+            {"id": "m-3", "course_id": "c-2", "title": "Modul Hilang", "pdf_url": "/api/uploads/missing.pdf"}
+        )
+
+        zip_path, manifest = self._run(
+            build_courses_export_zip(self.db, self.upload_dir, "lms_test")
+        )
+        try:
+            with zipfile.ZipFile(zip_path, "r") as zf:
+                names = set(zf.namelist())
+                self.assertIn("courses.csv", names)
+                self.assertIn("modules.csv", names)
+                self.assertIn("database/courses.json", names)
+                self.assertIn("database/modules.json", names)
+                self.assertIn("pdfs/modul1.pdf", names)
+                self.assertIn("pdfs/modul2.pdf", names)
+                self.assertIn("thumbnails/cover.png", names)
+                self.assertIn("manifest.json", names)
+
+                courses_csv = zf.read("courses.csv").decode("utf-8-sig")
+                modules_csv = zf.read("modules.csv").decode("utf-8-sig")
+                self.assertIn("Kursus A", courses_csv)
+                self.assertIn("Kursus B", courses_csv)
+                self.assertIn("modul1.pdf", courses_csv)
+                self.assertIn("Modul Dua", modules_csv)
+
+            self.assertEqual(manifest["collections"], {"courses": 2, "modules": 3})
+            self.assertEqual(len(manifest["pdfs"]), 2)
+            self.assertEqual(len(manifest["missing_pdfs"]), 1)
+            self.assertEqual(manifest["missing_pdfs"][0]["filename"], "missing.pdf")
+        finally:
+            if zip_path.exists():
+                zip_path.unlink()
+
+    def test_build_courses_export_zip_single_course_and_roundtrip_restore(self):
+        (self.upload_dir / "modul2.pdf").write_bytes(b"%PDF-1.4\nSecond PDF\n%%EOF")
+        self.db.courses.docs.append({"id": "c-2", "program_id": "p-1", "title": "Kursus B"})
+        self.db.modules.docs.append(
+            {"id": "m-2", "course_id": "c-2", "title": "Modul Dua", "pdf_url": "/api/uploads/modul2.pdf"}
+        )
+
+        zip_path, manifest = self._run(
+            build_courses_export_zip(
+                self.db,
+                self.upload_dir,
+                "lms_test",
+                course_filter={"id": "c-1"},
+                single_course_id="c-1",
+            )
+        )
+        try:
+            with zipfile.ZipFile(zip_path, "r") as zf:
+                names = set(zf.namelist())
+                self.assertIn("pdfs/modul1.pdf", names)
+                self.assertNotIn("pdfs/modul2.pdf", names)
+                self.assertEqual(manifest["course_id"], "c-1")
+                self.assertEqual(manifest["collections"], {"courses": 1, "modules": 1})
+
+            # Remove c-1 course, m-1 module, and modul1.pdf, then restore via merge
+            self.db.courses.docs = [c for c in self.db.courses.docs if c["id"] != "c-1"]
+            self.db.modules.docs = [m for m in self.db.modules.docs if m["id"] != "m-1"]
+            (self.upload_dir / "modul1.pdf").unlink()
+
+            result = self._run(
+                apply_backup_restore(
+                    db=self.db,
+                    upload_dir=self.upload_dir,
+                    zip_path=zip_path,
+                    restore_database=True,
+                    restore_files=True,
+                    mode="merge",
+                )
+            )
+            self.assertEqual(result["restored_collections"], {"courses": 1, "modules": 1})
+            self.assertEqual(result["restored_pdfs"], ["modul1.pdf"])
+            self.assertTrue((self.upload_dir / "modul1.pdf").is_file())
+            self.assertEqual(len(self.db.courses.docs), 2)
+            self.assertEqual(len(self.db.modules.docs), 2)
+            # Unrelated collections untouched
+            self.assertEqual(len(self.db.users.docs), 2)
+            self.assertEqual(len(self.db.programs.docs), 1)
+        finally:
+            if zip_path.exists():
+                zip_path.unlink()
 
 
 if __name__ == "__main__":

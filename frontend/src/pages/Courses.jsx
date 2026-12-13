@@ -4,7 +4,8 @@ import { api, formatApiError } from '../lib/api';
 import { toast } from 'sonner';
 import { useAuth } from '../lib/auth';
 import { Link } from 'react-router-dom';
-import { Plus, Trash2, Edit3, BookOpen } from 'lucide-react';
+import { Plus, Trash2, Edit3, BookOpen, Download } from 'lucide-react';
+import { downloadApiFile, parseBlobError } from '../lib/download';
 
 const DEFAULT_THUMB = 'https://images.unsplash.com/photo-1516321497487-e288fb19713f';
 
@@ -16,6 +17,7 @@ export default function Courses() {
   const [showForm, setShowForm] = useState(false);
   const [editing, setEditing] = useState(null);
   const [form, setForm] = useState({ title: '', description: '', program_id: '', instructor_id: '', thumbnail: '' });
+  const [exportingId, setExportingId] = useState('');
 
   const load = async () => {
     const [c, p] = await Promise.all([api.get('/courses'), api.get('/programs')]);
@@ -28,6 +30,20 @@ export default function Courses() {
   useEffect(() => { load(); }, []);
 
   const canEdit = user?.role === 'admin' || user?.role === 'instructor';
+
+  const handleExportCourses = async (courseId = null) => {
+    const key = courseId || 'all';
+    setExportingId(key);
+    try {
+      await downloadApiFile(courseId ? `/courses/${courseId}/export` : '/courses/export', {
+        fallbackFilename: courseId ? `lms-course-${courseId}.zip` : 'lms-courses-export.zip',
+      });
+      toast.success(courseId ? 'Course & PDF berhasil diexport' : 'Tabel course & PDF berhasil diexport');
+    } catch (err) {
+      toast.error(await parseBlobError(err));
+    }
+    setExportingId('');
+  };
 
   const submit = async (e) => {
     e.preventDefault();
@@ -59,16 +75,28 @@ export default function Courses() {
 
   return (
     <Shell>
-      <div className="flex items-center justify-between mb-8">
+      <div className="flex flex-wrap items-center justify-between gap-3 mb-8">
         <div>
           <h2 className="text-3xl font-semibold">{user.role === 'instructor' ? 'Course Saya' : 'Course'}</h2>
           <p className="text-[#666] mt-1">Kurikulum dan materi pembelajaran.</p>
         </div>
         {canEdit && (
-          <button onClick={() => { setShowForm(true); setEditing(null); setForm({ title: '', description: '', program_id: programs[0]?.id || '', instructor_id: user.role === 'instructor' ? user.id : '', thumbnail: '' }); }}
-            className="btn btn-primary flex items-center gap-2" data-testid="new-course-btn">
-            <Plus size={16} /> Course Baru
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => handleExportCourses(null)}
+              disabled={!!exportingId}
+              className="btn btn-outline flex items-center gap-2"
+              data-testid="export-courses-btn"
+            >
+              <Download size={16} />
+              {exportingId === 'all' ? 'Mengexport…' : 'Export Course & PDF'}
+            </button>
+            <button onClick={() => { setShowForm(true); setEditing(null); setForm({ title: '', description: '', program_id: programs[0]?.id || '', instructor_id: user.role === 'instructor' ? user.id : '', thumbnail: '' }); }}
+              className="btn btn-primary flex items-center gap-2" data-testid="new-course-btn">
+              <Plus size={16} /> Course Baru
+            </button>
+          </div>
         )}
       </div>
 
@@ -138,6 +166,16 @@ export default function Courses() {
               <div className="flex gap-2 mt-4">
                 <Link to={`/course/${c.id}/manage`} className="btn btn-primary text-sm">Kelola Materi</Link>
                 {canEdit && <>
+                  <button
+                    type="button"
+                    onClick={() => handleExportCourses(c.id)}
+                    disabled={!!exportingId}
+                    title="Export course & PDF"
+                    className="btn btn-outline text-sm p-2"
+                    data-testid={`export-course-${c.id}`}
+                  >
+                    <Download size={14} />
+                  </button>
                   <button onClick={() => startEdit(c)} className="btn btn-outline text-sm p-2" data-testid={`edit-course-${c.id}`}><Edit3 size={14} /></button>
                   <button onClick={() => remove(c.id)} className="btn btn-outline text-sm p-2" data-testid={`delete-course-${c.id}`}><Trash2 size={14} /></button>
                 </>}
