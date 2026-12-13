@@ -4,7 +4,7 @@ import { api, formatApiError } from '../lib/api';
 import { toast } from 'sonner';
 import { useAuth } from '../lib/auth';
 import { Link } from 'react-router-dom';
-import { Plus, Trash2, Edit3, BookOpen } from 'lucide-react';
+import { Plus, Trash2, Edit3, BookOpen, Download } from 'lucide-react';
 
 const DEFAULT_THUMB = 'https://images.unsplash.com/photo-1516321497487-e288fb19713f';
 
@@ -15,6 +15,7 @@ export default function Courses() {
   const [instructors, setInstructors] = useState([]);
   const [showForm, setShowForm] = useState(false);
   const [editing, setEditing] = useState(null);
+  const [exporting, setExporting] = useState(false);
   const [form, setForm] = useState({ title: '', description: '', program_id: '', instructor_id: '', thumbnail: '' });
 
   const load = async () => {
@@ -48,6 +49,26 @@ export default function Courses() {
     await api.delete(`/courses/${id}`); toast.success('Terhapus'); load();
   };
 
+  const exportCourses = async () => {
+    setExporting(true);
+    try {
+      const response = await api.get('/courses/export', { responseType: 'blob' });
+      const url = URL.createObjectURL(response.data);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = 'course-export.zip';
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 0);
+      toast.success('Export course berhasil diunduh');
+    } catch (err) {
+      toast.error(formatApiError(err));
+    } finally {
+      setExporting(false);
+    }
+  };
+
   const startEdit = (c) => {
     setEditing(c.id);
     setForm({
@@ -65,10 +86,17 @@ export default function Courses() {
           <p className="text-[#666] mt-1">Kurikulum dan materi pembelajaran.</p>
         </div>
         {canEdit && (
-          <button onClick={() => { setShowForm(true); setEditing(null); setForm({ title: '', description: '', program_id: programs[0]?.id || '', instructor_id: user.role === 'instructor' ? user.id : '', thumbnail: '' }); }}
-            className="btn btn-primary flex items-center gap-2" data-testid="new-course-btn">
-            <Plus size={16} /> Course Baru
-          </button>
+          <div className="flex items-center gap-2">
+            <button onClick={exportCourses} disabled={exporting}
+              className="btn btn-outline flex items-center gap-2" data-testid="export-courses-btn"
+              title="Unduh CSV course dan PDF materi dalam ZIP">
+              <Download size={16} /> {exporting ? 'Menyiapkan...' : 'Export Course'}
+            </button>
+            <button onClick={() => { setShowForm(true); setEditing(null); setForm({ title: '', description: '', program_id: programs[0]?.id || '', instructor_id: user.role === 'instructor' ? user.id : '', thumbnail: '' }); }}
+              className="btn btn-primary flex items-center gap-2" data-testid="new-course-btn">
+              <Plus size={16} /> Course Baru
+            </button>
+          </div>
         )}
       </div>
 

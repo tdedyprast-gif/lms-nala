@@ -8,6 +8,8 @@ import os
 import io
 import csv
 import re
+import tempfile
+import zipfile
 import asyncio
 import secrets
 import string
@@ -16,6 +18,7 @@ import logging
 import uuid
 from datetime import datetime, timezone, timedelta
 from typing import List, Optional, Literal
+from urllib.parse import urlparse
 
 import bcrypt
 import jwt
@@ -23,7 +26,7 @@ import resend
 from fastapi import FastAPI, APIRouter, HTTPException, Depends, Request, Response, status, UploadFile, File, Form
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
 from pydantic import BaseModel, Field, EmailStr, ConfigDict
@@ -689,6 +692,122 @@ async def list_courses(program_id: Optional[str] = None, user: dict = Depends(ge
             inst = await db.users.find_one({"id": c["instructor_id"]}, {"_id": 0, "name": 1})
             c["instructor_name"] = inst["name"] if inst else None
     return courses
+
+
+@api.get("/courses/export")
+async def export_courses(user: dict = Depends(require_roles("admin", "instructor"))):
+    query = {} if user["role"] == "admin" else {"instructor_id": user["id"]}
+    archive = tempfile.SpooledTemporaryFile(max_size=10 * 1024 * 1024, mode="w+b")
+    pdf_files = []
+    upload_root = UPLOAD_DIR.resolve()
+    course_columns = [
+        "course_id", "title", "description", "program_id", "instructor_id",
+        "thumbnail", "created_at",
+    ]
+    module_columns = [
+        "module_id", "course_id", "course_title", "module_order", "module_title",
+        "module_content", "pdf_url", "pdf_export_status", "pdf_archive_path",
+        "has_assignment", "assignment_title", "assignment_description", "max_score",
+    ]
+
+    def safe_csv_text(value):
+        if value is None:
+            return ""
+        if not isinstance(value, str):
+            return value
+        text = value
+        if text.lstrip().startswith(("=", "+", "-", "@", "\t", "\r")):
+            return f"'{text}"
+        return text
+
+    def archive_pdf_path(course, module):
+        pdf_url = module.get("pdf_url") or ""
+        if not pdf_url:
+            return "no_pdf", ""
+
+        path = urlparse(pdf_url).path
+        prefix = "/api/uploads/"
+        if not path.startswith(prefix):
+            return "external_url_not_downloaded", ""
+        filename = path[len(prefix):]
+        if not filename or "/" in filename or "\\" in filename or filename in (".", ".."):
+            return "missing_file", ""
+
+        filepath = (UPLOAD_DIR / filename).resolve()
+        if filepath.parent != upload_root or filepath.suffix.lower() != ".pdf" or not filepath.is_file():
+            return "missing_file", ""
+
+        def safe_part(value):
+            return re.sub(r"[^A-Za-z0-9._-]+", "-", str(value)).strip("-.") or "item"
+
+        archive_path = (
+            f"pdf/{safe_part(course.get('title'))}_{safe_part(course.get('id'))}/"
+            f"{safe_part(module.get('id'))}_{safe_part(module.get('title'))}.pdf"
+        )
+        return "exported", (filepath, archive_path)
+
+    try:
+        with zipfile.ZipFile(archive, mode="w", compression=zipfile.ZIP_DEFLATED) as zip_file:
+            with zip_file.open("courses.csv", mode="w") as csv_binary:
+                csv_text = io.TextIOWrapper(csv_binary, encoding="utf-8-sig", newline="")
+                writer = csv.writer(csv_text)
+                writer.writerow(course_columns)
+                async for course in db.courses.find(query, {"_id": 0}).sort("title", 1):
+                    row = [
+                        course.get("id"), course.get("title"), course.get("description"),
+                        course.get("program_id"), course.get("instructor_id"),
+                        course.get("thumbnail"), course.get("created_at"),
+                    ]
+                    writer.writerow([safe_csv_text(value) for value in row])
+                csv_text.flush()
+                csv_text.detach()
+
+            with zip_file.open("modules.csv", mode="w") as csv_binary:
+                csv_text = io.TextIOWrapper(csv_binary, encoding="utf-8-sig", newline="")
+                writer = csv.writer(csv_text)
+                writer.writerow(module_columns)
+                async for course in db.courses.find(query, {"_id": 0}).sort("title", 1):
+                    modules = await db.modules.find(
+                        {"course_id": course["id"]}, {"_id": 0}
+                    ).sort("order", 1).to_list(None)
+                    for module in modules:
+                        pdf_status, pdf = archive_pdf_path(course, module)
+                        pdf_archive_path_value = ""
+                        if pdf_status == "exported":
+                            filepath, pdf_archive_path_value = pdf
+                            pdf_files.append((filepath, pdf_archive_path_value))
+                        row = [
+                            module.get("id"), course.get("id"), course.get("title"),
+                            module.get("order"), module.get("title"), module.get("content"),
+                            module.get("pdf_url"), pdf_status, pdf_archive_path_value,
+                            module.get("has_assignment"),
+                            module.get("assignment_title"), module.get("assignment_description"),
+                            module.get("max_score"),
+                        ]
+                        writer.writerow([safe_csv_text(value) for value in row])
+                csv_text.flush()
+                csv_text.detach()
+
+            for filepath, archive_path in pdf_files:
+                zip_file.write(filepath, archive_path)
+
+        archive.seek(0)
+    except Exception:
+        archive.close()
+        raise
+
+    def read_archive():
+        try:
+            while chunk := archive.read(1024 * 1024):
+                yield chunk
+        finally:
+            archive.close()
+
+    return StreamingResponse(
+        read_archive(),
+        media_type="application/zip",
+        headers={"Content-Disposition": 'attachment; filename="course-export.zip"'},
+    )
 
 
 @api.get("/courses/{course_id}")

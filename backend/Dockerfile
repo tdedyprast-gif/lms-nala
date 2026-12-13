@@ -44,6 +44,7 @@ WORKDIR /app
 
 # Copy source
 COPY --chown=app:app . .
+RUN mkdir -p /app/uploads && chown app:app /app/uploads
 
 # Switch ke non-root
 USER app
